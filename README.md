@@ -87,20 +87,50 @@ Use API keys with narrow permissions and spending limits all the same.
 ## Build and install
 
 ```sh
-make test       # 37 checks against a test build: file store, scripted answers
-make install    # sign (ad hoc, hardened runtime), then copy to /usr/local/bin with sudo
+make test             # 37 checks against a test build: file store, scripted answers
+make install          # sign ad hoc (hardened runtime), copy to /usr/local/bin with sudo
+make install-signed   # the same, signed with your certificate (below)
 ```
 
-**Ad hoc signing is the default.** The Keychain then trusts exactly this
-build. After a rebuild, the first read shows the Keychain dialog once for
-the new build: click Always Allow.
+**Ad hoc signing** (`make install`) needs no setup, but the Keychain then
+trusts exactly that build. After each rebuild, every item shows the
+Keychain dialog once for the new build: click Always Allow.
 
-**Signing with a certificate** (`make install IDENTITY=<name>`) keeps that
-trust across rebuilds. But anyone who can use the certificate's private key
-can sign a binary the Keychain trusts. If the key sits in your login keychain
-and you allowed `codesign` to use it without asking, other programs running
-as you can do so too. Keep such a key in a separate keychain that stays
-locked.
+**Signing with a certificate** (`make install-signed`) keeps the Keychain's
+trust across rebuilds. It unlocks the signing keychain, which asks for that
+keychain's password. Then it signs with the certificate named
+`keychain-env` and locks the keychain again, even if signing fails or is
+interrupted. `IDENTITY` (a name or SHA-1) and `SIGNING_KEYCHAIN` (default
+`~/Library/Keychains/signing.keychain-db`) can be passed to `make` or put
+in a `local.mk` next to the Makefile, which is not committed.
+
+Anyone who can use the certificate's private key can sign a binary the
+Keychain trusts, so the key lives in its own keychain, unlocked only while
+signing. A self-signed certificate is enough: no Apple Developer account
+is needed. One-time setup:
+
+```sh
+# A keychain just for signing (asks for its own password), locking on
+# sleep and after 5 minutes in case it is ever left unlocked.
+security create-keychain ~/Library/Keychains/signing.keychain-db
+security set-keychain-settings -l -u -t 300 ~/Library/Keychains/signing.keychain-db
+
+# A self-signed code-signing certificate, imported into it.
+cd "$(mktemp -d)"
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=keychain-env" \
+  -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning" \
+  -keyout key.pem -out cert.pem
+openssl pkcs12 -export -legacy -inkey key.pem -in cert.pem -out kce.p12 -passout pass:import  # LibreSSL: no -legacy
+security import kce.p12 -k ~/Library/Keychains/signing.keychain-db -P import
+rm -f key.pem kce.p12
+```
+
+`make install-signed` names the keychain to `codesign` directly, so it
+need not be on your keychain search list. When `codesign` asks to use the
+key, click **Allow**, not **Always Allow**: "Always Allow" lets any program
+running `codesign` sign with it while the keychain is unlocked. If `codesign` rejects the certificate as
+untrusted, trust it for code signing only:
+`security add-trusted-cert -r trustRoot -p codeSign -k ~/Library/Keychains/signing.keychain-db cert.pem`.
 
 **Building inside srt-agent** needs the `lang/swift` group
 (`examples/groups/lang/swift.jsonc` in the srt-agent repository). The
