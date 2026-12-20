@@ -16,7 +16,7 @@ pi                                                   # first time: Touch ID, the
 | `keychain-env run COMMAND [ARGS...]` | Runs COMMAND with the variables of entry `$KEYCHAIN_ENV`, or else of the entry named after COMMAND. A program not yet allowed for that entry needs Touch ID or your password first. |
 | `keychain-env set NAME` | Asks for Touch ID or your password, then reads `VAR=value` lines (hidden when typed; Enter, then Ctrl-D). Adds or changes those variables and keeps the others. A value may be quoted, see below. `VAR=` (or `VAR=''`) removes `VAR`. Removing the last one deletes the entry. |
 | `keychain-env show` | Lists the entries. |
-| `keychain-env show NAME` | After Touch ID or your password, prints the variables as `VAR="value"` lines, values included, and the allowed programs as `# allowed:` lines. Any POSIX shell can `eval` the output, and it can be given back to `set` unchanged. |
+| `keychain-env show NAME` | After Touch ID or your password, prints the variables as `VAR="value"` lines, values included, and the allowed programs as `# allowed:` lines (control characters in a path, such as a newline, shown as `\u{a}`, so each stays one comment line). Any POSIX shell can `eval` the output, and it can be given back to `set` unchanged. |
 | `keychain-env revoke NAME` | Forgets every program allowed for the entry. Needs no confirmation. |
 | `keychain-env migrate` | Saves the store again with the running build, so the Keychain trusts only it. `make install` runs it for you. |
 

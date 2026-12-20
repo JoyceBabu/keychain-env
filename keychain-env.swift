@@ -291,7 +291,25 @@ func updateStore<T>(_ change: (inout Store) -> T) -> T {
 }
 
 func describeChain(_ chain: Chain) -> String {
-    chain.count > 1 ? "\(chain[0].path) (run by \(chain[1].path))" : chain[0].path
+    chain.count > 1 ? "\(printablePath(chain[0].path)) (run by \(printablePath(chain[1].path)))"
+        : printablePath(chain[0].path)
+}
+
+/// A path on one line: control characters (a newline would end show's
+/// comment, and the rest would run when its output is evaluated) and line
+/// separators as \u{…}, and a backslash doubled so the two cannot be mixed up.
+func printablePath(_ path: String) -> String {
+    var out = ""
+    for scalar in path.unicodeScalars {
+        if scalar == "\\" {
+            out += "\\\\"
+        } else if scalar.properties.generalCategory == .control || scalar.value == 0x2028 || scalar.value == 0x2029 {
+            out += "\\u{" + String(scalar.value, radix: 16) + "}"
+        } else {
+            out.unicodeScalars.append(scalar)
+        }
+    }
+    return out
 }
 
 // MARK: - Confirmation

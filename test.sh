@@ -110,6 +110,18 @@ DEF=3" "$out"
 check "second run needs no confirmation" "" "$(no_ run tool 2>&1 | grep '^\[confirm\]\|not allowed')"
 check "show lists allowed program" "# allowed: $(realpath "$work/bin/tool") (run by /bin/sh)" "$(yes_ show tool 2>/dev/null | tail -1)"
 
+# --- a program path with a newline stays on its comment line
+odd=$'odd\ntouch "$PWNED" #'
+cp "$work/bin/tool" "$work/bin/$odd"
+printf 'X=1\n' | yes_ set oddtool >/dev/null 2>&1
+KEYCHAIN_ENV=oddtool yes_ run "$work/bin/$odd" >/dev/null 2>&1
+check "odd path shown escaped" "# allowed: $(realpath "$work/bin")/odd\\u{a}touch \"\$PWNED\" # (run by /bin/sh)" \
+  "$(yes_ show oddtool 2>/dev/null | grep '^# allowed')"
+PWNED=$work/pwned3 sh -c 'eval "$1"' sh "$(yes_ show oddtool 2>/dev/null)"
+check "evaluating show runs nothing from a path" "no" "$([[ -e $work/pwned3 ]] && echo yes || echo no)"
+printf 'X=\n' | yes_ set oddtool >/dev/null 2>&1
+rm -f "$work/bin/$odd"
+
 # --- environment cleaning
 out=$(KEYCHAIN_ENV_TEST_CONFIRM=no PYTHONPATH=/evil DYLD_INSERT_LIBRARIES=/evil.dylib NODE_OPTIONS=--require=/evil KEEP_ME=1 "$bin" run tool 2>&1)
 check "injection variables removed, others kept" "args: "$'\n'"flags: e
