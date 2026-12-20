@@ -2,8 +2,8 @@
 #   make                 build build/keychain-env
 #   make test            build a test variant (file store, scripted
 #                        confirmation) and run test.sh against it
-#   make install         sign ad hoc (hardened runtime), then copy it
-#                        root-owned into $(PREFIX)/bin (sudo)
+#   make install         sign ad hoc (hardened runtime), copy it root-owned
+#                        into $(PREFIX)/bin (sudo), run keychain-env migrate
 #   make install-signed  the same, signed with your certificate: unlocks
 #                        SIGNING_KEYCHAIN, signs, locks it again
 #   make sign / sign-cert  only the signing step of each
@@ -67,11 +67,15 @@ sign-cert: build/keychain-env
 	  || { echo 'Signing failed: is there a "$(IDENTITY)" certificate in $(SIGNING_KEYCHAIN)? (see README)'; exit 1; }
 	codesign --verify --strict --verbose=1 build/keychain-env
 
+# After installing, the new build saves the store again (keychain-env
+# migrate), so only it is trusted and later launches are not asked.
 install: sign
 	sudo install -o root -g wheel -m 755 build/keychain-env $(PREFIX)/bin/keychain-env
+	$(PREFIX)/bin/keychain-env migrate
 
 install-signed: sign-cert
 	sudo install -o root -g wheel -m 755 build/keychain-env $(PREFIX)/bin/keychain-env
+	$(PREFIX)/bin/keychain-env migrate
 
 clean:
 	rm -rf build

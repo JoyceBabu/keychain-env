@@ -15,8 +15,10 @@ pi                                                   # first time: Touch ID, the
 |---|---|
 | `keychain-env run COMMAND [ARGS...]` | Runs COMMAND with the variables of entry `$KEYCHAIN_ENV`, or else of the entry named after COMMAND. A program not yet allowed for that entry needs Touch ID or your password first. |
 | `keychain-env set NAME` | Asks for Touch ID or your password, then reads `VAR=value` lines (hidden when typed; Enter, then Ctrl-D). Adds or changes those variables and keeps the others. A value may be quoted, see below. `VAR=` (or `VAR=''`) removes `VAR`. Removing the last one deletes the entry. |
-| `keychain-env show NAME` | After Touch ID or your password, prints the variables, values included, and the allowed programs as `# allowed:` lines. The output can be given back to `set`. |
+| `keychain-env show` | Lists the entries. |
+| `keychain-env show NAME` | After Touch ID or your password, prints the variables as `VAR="value"` lines, values included, and the allowed programs as `# allowed:` lines. Any POSIX shell can `eval` the output, and it can be given back to `set` unchanged. |
 | `keychain-env revoke NAME` | Forgets every program allowed for the entry. Needs no confirmation. |
+| `keychain-env migrate` | Saves the store again with the running build, so the Keychain trusts only it. `make install` runs it for you. |
 
 **Values in `set`:**
 
@@ -24,22 +26,34 @@ pi                                                   # first time: Touch ID, the
 |---|---|
 | `KEY=a b` | `a b` (unquoted: taken as it is, backslashes included) |
 | `KEY='a b'` or `KEY="a b"` | `a b` |
-| `KEY='it\'s'`, `KEY="say \"hi\""` | `it's`, `say "hi"` |
-| `KEY='end\\'` | `end\` (`\\` is a backslash inside quotes; any other backslash stays) |
+| `KEY='it\'s'` | `it's` (inside `'…'`, `\'` is a quote and `\\` a backslash) |
+| `KEY="say \"hi\" \$HOME"` | `say "hi" $HOME` (inside `"…"`, as in POSIX shells, `\"` `\\` `\$` and `` \` `` are those characters) |
+| `KEY='end\\'` | `end\` (any other backslash inside quotes stays) |
 | `KEY='it's'` | error: unescaped quote, nothing saved |
 | `KEY='half` | error: no closing quote, nothing saved |
+
+`show NAME` prints values the way a POSIX shell reads them: `"…"` with
+`"`, `\`, `$` and `` ` `` escaped. So `eval "$(keychain-env show pi)"`
+sets the variables in your shell, and nothing in a value is run or
+expanded. The keys then live in that shell, and once exported, every
+program started from it gets them, which is what `run` avoids.
 
 `keychain-env` has no options of its own, so everything after `run` goes to
 the command unchanged. `KEYCHAIN_ENV` is removed before the command starts.
 
 ## How it protects the keys
 
-- **Only this binary reads the entries silently.** Each entry is stored as
-  two Keychain items (service `keychain-env:NAME`, accounts `variables` and
-  `approvals`), created by `keychain-env` itself, so the Keychain lets only
-  this binary, matched by its code signature, read them without asking. Any
-  other program, `security` included, gets a macOS dialog it cannot answer
+- **Only this build reads the store silently.** All entries are kept in one
+  Keychain item (service `keychain-env`), and every save creates it anew
+  with the running build. A new item's trusted-programs list and partition
+  list name only its creator. Any other program, `security` and other
+  builds of `keychain-env` included, gets a macOS dialog it cannot answer
   for you.
+- **Saves can't lose the store.** Each save writes a new copy
+  (`store-N+1`) before removing the older one. Readers take the newest copy,
+  so an interrupted save, or an older copy macOS won't let it remove, leaves
+  a complete store behind. A lock file stops simultaneous runs from undoing
+  each other's changes.
 - **Programs are allowed per entry, by content.** An approval records the
   real path and SHA-256 of the program that will run. For a script, it also
   records its interpreter, found the way the kernel would find it,
@@ -87,27 +101,44 @@ Use API keys with narrow permissions and spending limits all the same.
 ## Build and install
 
 ```sh
-make test             # 37 checks against a test build: file store, scripted answers
-make install          # sign ad hoc (hardened runtime), copy to /usr/local/bin with sudo
+make test             # 63 checks against a test build: file store, scripted answers
+make install          # sign ad hoc (hardened runtime), copy to /usr/local/bin with sudo, migrate
 make install-signed   # the same, signed with your certificate (below)
 ```
 
-**Ad hoc signing** (`make install`) needs no setup, but the Keychain then
-trusts exactly that build. After each rebuild, every item shows the
-Keychain dialog once for the new build: click Always Allow.
+**After installing a new build**, the Keychain doesn't know it yet: macOS
+asks once before the new build may read the store. That happens during the
+`keychain-env migrate` step, which re-creates the store with the new build,
+so later launches are silent. Click **Allow**, not Always Allow: the new
+item trusts the new build anyway, and Always Allow would leave a permanent
+grant behind if the dialog ever came from something else. Removing the
+older copy may ask too; denying it is harmless, the copy is no longer used.
 
-**Signing with a certificate** (`make install-signed`) keeps the Keychain's
-trust across rebuilds. It unlocks the signing keychain, which asks for that
-keychain's password. Then it signs with the certificate named
-`keychain-env` and locks the keychain again, even if signing fails or is
-interrupted. `IDENTITY` (a name or SHA-1) and `SIGNING_KEYCHAIN` (default
-`~/Library/Keychains/signing.keychain-db`) can be passed to `make` or put
-in a `local.mk` next to the Makefile, which is not committed.
+Reading a Keychain item runs two independent checks, and each has its own
+dialog:
 
-Anyone who can use the certificate's private key can sign a binary the
-Keychain trusts, so the key lives in its own keychain, unlocked only while
-signing. A self-signed certificate is enough: no Apple Developer account
-is needed. One-time setup:
+| Dialog | Check | Who passes it |
+|---|---|---|
+| "wants to **use** your confidential information stored in …" | the item's trusted-programs list | the build that created the item, or with a certificate, any build signed by it |
+| "wants to **access** key … enter the keychain password" | the item's partition list | only the exact build (`cdhash:`): Apple's `securityd` gives a stable `teamid:` only to code signed with an Apple-issued certificate |
+
+So an ad hoc build (`make install`) gets both dialogs once per install. A
+build signed with your own certificate (`make install-signed`) gets only
+the second: a self-signed certificate never carries a Team ID, so it can't
+avoid the partition check. The certificate saves one dialog per install.
+
+**Signing with a certificate** (`make install-signed`) unlocks the signing
+keychain, which asks for that keychain's password. Then it signs with the
+certificate named `keychain-env` and locks the keychain again, even if
+signing fails or is interrupted. `IDENTITY` (a name or SHA-1) and
+`SIGNING_KEYCHAIN` (default `~/Library/Keychains/signing.keychain-db`) can
+be passed to `make` or put in a `local.mk` next to the Makefile, which is
+not committed.
+
+Anyone who can use the certificate's private key can sign a binary that
+passes the trusted-programs check, so the key lives in its own keychain,
+unlocked only while signing. It's a self-signed certificate, so no Apple
+Developer account is needed. One-time setup:
 
 ```sh
 # A keychain just for signing (asks for its own password), locking on
@@ -128,8 +159,9 @@ rm -f key.pem kce.p12
 `make install-signed` names the keychain to `codesign` directly, so it
 need not be on your keychain search list. When `codesign` asks to use the
 key, click **Allow**, not **Always Allow**: "Always Allow" lets any program
-running `codesign` sign with it while the keychain is unlocked. If `codesign` rejects the certificate as
-untrusted, trust it for code signing only:
+running `codesign` sign with it while the keychain is unlocked. If
+`codesign` rejects the certificate as untrusted, trust it for code signing
+only:
 `security add-trusted-cert -r trustRoot -p codeSign -k ~/Library/Keychains/signing.keychain-db cert.pem`.
 
 **Building inside srt-agent** needs the `lang/swift` group
@@ -137,14 +169,3 @@ untrusted, trust it for code signing only:
 Makefile gives the compiler a temp folder under `build/`, because the xcrun
 shims point `TMPDIR` at your real temp folder. It also works around a
 Command Line Tools release that installs the SwiftBridging module map twice.
-
-## Moving from the bash version
-
-The bash script stored entries under service `keychain-env-NAME`. This
-version uses `keychain-env:NAME` and does not read the old ones. Show and
-re-enter the old values, then delete the old entry:
-
-```sh
-security find-generic-password -a "$USER" -s keychain-env-pi -w | base64 -d | keychain-env set pi
-security delete-generic-password -a "$USER" -s keychain-env-pi
-```

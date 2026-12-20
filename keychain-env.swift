@@ -1,11 +1,12 @@
 // keychain-env: environment variables kept in the macOS Keychain, given only
 // to programs you have allowed.
 //
-// Each entry NAME is two Keychain items, service "keychain-env:NAME":
-//   account "variables": VAR=value lines
-//   account "approvals": JSON list of allowed program chains
-// Items are created by this binary, so the Keychain lets only this binary
-// (matched by its code signature) read them without asking.
+// Every entry lives in one Keychain item: service "keychain-env", account
+// "store-N", holding JSON. Each save writes a new item with the next N and
+// then removes the older ones, so an interrupted save leaves the previous
+// copy, and readers take the highest N. A new item trusts only the program
+// that created it: re-saving with a new build (keychain-env migrate) makes
+// that build the only one the Keychain lets read it without asking.
 
 import CryptoKit
 import Darwin
@@ -23,10 +24,14 @@ let usage = """
           Add or change variables: VAR=value lines on stdin (hidden when typed;
           Enter, then Ctrl-D ends). A value may be quoted: VAR='it\\'s' stores
           it's. VAR= removes VAR. Others are kept.
-      keychain-env show NAME
-          Print the entry's variables, values included, and its allowed programs.
+      keychain-env show [NAME]
+          Without NAME, list the entries. With NAME, print its variables as
+          VAR="value" lines a POSIX shell can eval, and its allowed programs.
       keychain-env revoke NAME
           Forget every program allowed for the entry.
+      keychain-env migrate
+          Save the store again with this build, after installing a new one, so
+          the Keychain stops asking this build for access.
 
     """
 
@@ -60,102 +65,7 @@ func isVariableName(_ s: String) -> Bool {
     return s.unicodeScalars.allSatisfy { $0 == "_" || ($0.isASCII && CharacterSet.alphanumerics.contains($0)) }
 }
 
-// MARK: - Storage
-
-enum Item: String { case variables, approvals }
-
-func describe(_ status: OSStatus) -> String {
-    (SecCopyErrorMessageString(status, nil) as String?) ?? "error \(status)"
-}
-
-#if TESTING
-// Test builds keep items as files in $KEYCHAIN_ENV_TEST_STORE: the sandbox
-// they are tested in cannot reach a keychain.
-func itemFile(_ name: String, _ item: Item) -> URL {
-    guard let dir = ProcessInfo.processInfo.environment["KEYCHAIN_ENV_TEST_STORE"] else {
-        fail("test build: set KEYCHAIN_ENV_TEST_STORE")
-    }
-    return URL(fileURLWithPath: dir).appendingPathComponent(name + "." + item.rawValue)
-}
-
-func readItem(_ name: String, _ item: Item) -> Data? {
-    try? Data(contentsOf: itemFile(name, item))
-}
-
-func writeItem(_ name: String, _ item: Item, _ data: Data) {
-    do { try data.write(to: itemFile(name, item)) } catch { fail("could not save \(name): \(error)") }
-}
-
-func deleteItem(_ name: String, _ item: Item) {
-    try? FileManager.default.removeItem(at: itemFile(name, item))
-}
-#else
-func itemQuery(_ name: String, _ item: Item) -> [String: Any] {
-    [kSecClass as String: kSecClassGenericPassword,
-     kSecAttrService as String: "keychain-env:" + name,
-     kSecAttrAccount as String: item.rawValue]
-}
-
-/// The item's data, or nil if there is none. Any other failure (a refused or
-/// cancelled access prompt, a locked keychain) stops the program, so callers
-/// never mistake an unreadable entry for an empty one.
-func readItem(_ name: String, _ item: Item) -> Data? {
-    var query = itemQuery(name, item)
-    query[kSecReturnData as String] = true
-    query[kSecMatchLimit as String] = kSecMatchLimitOne
-    var result: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
-    if status == errSecItemNotFound { return nil }
-    guard status == errSecSuccess, let data = result as? Data else {
-        fail("could not read keychain-env:\(name) \(item.rawValue): \(describe(status))")
-    }
-    return data
-}
-
-func writeItem(_ name: String, _ item: Item, _ data: Data) {
-    let query = itemQuery(name, item)
-    let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-    if status == errSecSuccess { return }
-    guard status == errSecItemNotFound else {
-        fail("could not save keychain-env:\(name) \(item.rawValue): \(describe(status))")
-    }
-    // A new item's access list trusts only the creating program: this one.
-    var attributes = query
-    attributes[kSecValueData as String] = data
-    attributes[kSecAttrLabel as String] = "keychain-env:\(name) \(item.rawValue)"
-    attributes[kSecAttrDescription as String] = "keychain-env"
-    let added = SecItemAdd(attributes as CFDictionary, nil)
-    guard added == errSecSuccess else {
-        fail("could not save keychain-env:\(name) \(item.rawValue): \(describe(added))")
-    }
-}
-
-func deleteItem(_ name: String, _ item: Item) {
-    let status = SecItemDelete(itemQuery(name, item) as CFDictionary)
-    guard status == errSecSuccess || status == errSecItemNotFound else {
-        fail("could not delete keychain-env:\(name) \(item.rawValue): \(describe(status))")
-    }
-}
-#endif
-
-// MARK: - Variables
-
-typealias Variables = [(name: String, value: String)]
-
-func decodeVariables(_ data: Data?, _ entry: String) -> Variables {
-    guard let data else { return [] }
-    guard let text = String(data: data, encoding: .utf8) else { fail("\(entry): stored variables are not UTF-8") }
-    return text.split(separator: "\n").compactMap { line in
-        guard let eq = line.firstIndex(of: "="), isVariableName(String(line[..<eq])) else { return nil }
-        return (String(line[..<eq]), String(line[line.index(after: eq)...]))
-    }
-}
-
-func encodeVariables(_ variables: Variables) -> Data {
-    Data(variables.map { "\($0.name)=\($0.value)\n" }.joined().utf8)
-}
-
-// MARK: - Approvals
+// MARK: - Store
 
 /// A program that will run: the file actually executed or interpreted, and
 /// the SHA-256 of its contents.
@@ -167,17 +77,217 @@ struct Program: Codable, Equatable {
 /// The target first, then its interpreter, if it is a script.
 typealias Chain = [Program]
 
-func loadApprovals(_ entry: String) -> [Chain] {
-    guard let data = readItem(entry, .approvals) else { return [] }
-    guard let chains = try? JSONDecoder().decode([Chain].self, from: data) else {
-        fail("\(entry): stored approvals are unreadable; `keychain-env revoke \(entry)` clears them")
-    }
-    return chains
+struct Variable: Codable {
+    var name: String
+    var value: String
 }
 
-func saveApprovals(_ entry: String, _ chains: [Chain]) {
-    guard let data = try? JSONEncoder().encode(chains) else { fail("could not encode approvals") }
-    writeItem(entry, .approvals, data)
+struct Entry: Codable {
+    var variables: [Variable] = []
+    var approvals: [Chain] = []
+}
+
+struct Store: Codable {
+    var entries: [String: Entry] = [:]
+}
+
+/// One saved copy of the store: account "store-<generation>", and the cdhash
+/// of the build that created it.
+struct StoredItem {
+    let generation: Int
+    let creator: String
+    var account: String { "store-\(generation)" }
+}
+
+func generation(ofAccount account: String) -> Int? {
+    guard account.hasPrefix("store-"), let n = Int(account.dropFirst(6)), n > 0 else { return nil }
+    return n
+}
+
+func describe(_ status: OSStatus) -> String {
+    (SecCopyErrorMessageString(status, nil) as String?) ?? "error \(status)"
+}
+
+func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+
+#if TESTING
+// Test builds keep items as files in $KEYCHAIN_ENV_TEST_STORE (the sandbox
+// they are tested in cannot reach a keychain), take their own cdhash from
+// $KEYCHAIN_ENV_TEST_CDHASH, and fail deletes when
+// $KEYCHAIN_ENV_TEST_DELETE_FAILS is set.
+let testStore: String = {
+    guard let dir = ProcessInfo.processInfo.environment["KEYCHAIN_ENV_TEST_STORE"] else {
+        fail("test build: set KEYCHAIN_ENV_TEST_STORE")
+    }
+    return dir
+}()
+
+let ownCDHash = ProcessInfo.processInfo.environment["KEYCHAIN_ENV_TEST_CDHASH"] ?? "build-1"
+let lockPath = testStore + "/lock"
+
+func testFile(_ account: String, _ suffix: String) -> URL {
+    URL(fileURLWithPath: testStore).appendingPathComponent(account + "." + suffix)
+}
+
+func listItems() -> [StoredItem] {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: testStore)) ?? []
+    return names.compactMap { name in
+        guard name.hasSuffix(".data"), let n = generation(ofAccount: String(name.dropLast(5))) else { return nil }
+        let account = String(name.dropLast(5))
+        let creator = (try? String(contentsOf: testFile(account, "creator"), encoding: .utf8)) ?? ""
+        return StoredItem(generation: n, creator: creator)
+    }
+}
+
+func readItem(_ item: StoredItem) -> Data {
+    guard let data = try? Data(contentsOf: testFile(item.account, "data")) else { fail("could not read the store") }
+    return data
+}
+
+func addItem(_ item: StoredItem, _ data: Data) {
+    do {
+        try item.creator.write(to: testFile(item.account, "creator"), atomically: true, encoding: .utf8)
+        try data.write(to: testFile(item.account, "data"))
+    } catch {
+        fail("could not save the store: \(error)")
+    }
+}
+
+func deleteItem(_ item: StoredItem) -> OSStatus {
+    if ProcessInfo.processInfo.environment["KEYCHAIN_ENV_TEST_DELETE_FAILS"] != nil { return errSecAuthFailed }
+    try? FileManager.default.removeItem(at: testFile(item.account, "creator"))
+    try? FileManager.default.removeItem(at: testFile(item.account, "data"))
+    return errSecSuccess
+}
+#else
+let service = "keychain-env"
+let lockPath = NSHomeDirectory() + "/Library/Caches/keychain-env.lock"
+
+/// The cdhash of this build, which the Keychain's partition list records.
+let ownCDHash: String = {
+    var code: SecCode?
+    var staticCode: SecStaticCode?
+    var info: CFDictionary?
+    guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+          SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+          SecCodeCopySigningInformation(staticCode, [], &info) == errSecSuccess,
+          let unique = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data
+    else { return "" }
+    return hex(unique)
+}()
+
+/// Every saved copy, from its attributes only: this reads no secret, so the
+/// Keychain does not ask.
+func listItems() -> [StoredItem] {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: service,
+        kSecMatchLimit as String: kSecMatchLimitAll,
+        kSecReturnAttributes as String: true,
+    ]
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    if status == errSecItemNotFound { return [] }
+    guard status == errSecSuccess, let items = result as? [[String: Any]] else {
+        fail("could not list the store: \(describe(status))")
+    }
+    return items.compactMap { attributes in
+        guard let account = attributes[kSecAttrAccount as String] as? String,
+              let n = generation(ofAccount: account) else { return nil }
+        return StoredItem(generation: n, creator: attributes[kSecAttrComment as String] as? String ?? "")
+    }
+}
+
+func itemQuery(_ item: StoredItem) -> [String: Any] {
+    [kSecClass as String: kSecClassGenericPassword,
+     kSecAttrService as String: service,
+     kSecAttrAccount as String: item.account]
+}
+
+/// Any failure (a refused or cancelled Keychain dialog, a locked keychain)
+/// stops the program, so an unreadable store is never taken for an empty one.
+func readItem(_ item: StoredItem) -> Data {
+    var query = itemQuery(item)
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    guard status == errSecSuccess, let data = result as? Data else {
+        fail("could not read the store: \(describe(status))")
+    }
+    return data
+}
+
+/// A new item's access list and partition list name only its creator: this build.
+func addItem(_ item: StoredItem, _ data: Data) {
+    var attributes = itemQuery(item)
+    attributes[kSecValueData as String] = data
+    attributes[kSecAttrLabel as String] = "keychain-env"
+    attributes[kSecAttrDescription as String] = "keychain-env store"
+    attributes[kSecAttrComment as String] = item.creator
+    let status = SecItemAdd(attributes as CFDictionary, nil)
+    guard status == errSecSuccess else { fail("could not save the store: \(describe(status))") }
+}
+
+func deleteItem(_ item: StoredItem) -> OSStatus {
+    SecItemDelete(itemQuery(item) as CFDictionary)
+}
+#endif
+
+/// The newest saved copy, decoded. With hint, says when another build wrote
+/// it, which is when the Keychain asks this build for access.
+func loadStore(hint: Bool = true) -> (store: Store, items: [StoredItem]) {
+    let items = listItems()
+    guard let newest = items.max(by: { $0.generation < $1.generation }) else { return (Store(), []) }
+    if hint && newest.creator != ownCDHash {
+        warn("the store was saved by another build of keychain-env; run `keychain-env migrate` so this one is not asked again")
+    }
+    guard let store = try? JSONDecoder().decode(Store.self, from: readItem(newest)) else {
+        fail("the store (\(newest.account)) is unreadable")
+    }
+    return (store, items)
+}
+
+func encodeStore(_ store: Store) -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    guard let data = try? encoder.encode(store) else { fail("could not encode the store") }
+    return data
+}
+
+/// Saves a new copy created by this build, then removes the older ones. A
+/// copy that cannot be removed stays behind, unused: readers take the newest.
+func saveStore(_ store: Store, replacing items: [StoredItem]) {
+    let data = encodeStore(store)
+    let next = StoredItem(generation: (items.map(\.generation).max() ?? 0) + 1, creator: ownCDHash)
+    addItem(next, data)
+    for item in items {
+        let status = deleteItem(item)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            warn("could not remove the older copy \(item.account) (\(describe(status))); it is no longer used")
+        }
+    }
+}
+
+/// Runs body holding the store lock, so simultaneous runs cannot undo each
+/// other's changes.
+func withLock<T>(_ body: () -> T) -> T {
+    let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+    guard fd >= 0 else { fail("cannot open \(lockPath): \(String(cString: strerror(errno)))") }
+    flock(fd, LOCK_EX)
+    defer { flock(fd, LOCK_UN); close(fd) }
+    return body()
+}
+
+/// Load, change and, if anything changed, save, under the lock.
+func updateStore<T>(_ change: (inout Store) -> T) -> T {
+    withLock {
+        var (store, items) = loadStore(hint: false)
+        let before = encodeStore(store)
+        let result = change(&store)
+        if encodeStore(store) != before { saveStore(store, replacing: items) }
+        return result
+    }
 }
 
 func describeChain(_ chain: Chain) -> String {
@@ -317,9 +427,9 @@ let removedVariables: Set<String> = [
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
 ]
 
-func childEnvironment(_ variables: Variables) -> [String] {
+func childEnvironment(_ variables: [Variable]) -> [String] {
     var result = environment.filter { name, _ in !removedVariables.contains(name) && !name.hasPrefix("DYLD_") }
-    for (name, value) in variables { result[name] = value }
+    for variable in variables { result[variable.name] = variable.value }
     return result.map { "\($0.key)=\($0.value)" }
 }
 
@@ -370,38 +480,40 @@ func checkedEntry(_ args: [String]) -> String {
 
 func runCommand(_ args: [String]) -> Never {
     guard !args.isEmpty else { usageExit() }
-    let entry = environment["KEYCHAIN_ENV"].flatMap { $0.isEmpty ? nil : $0 } ?? (args[0] as NSString).lastPathComponent
-    guard isEntryName(entry) else { fail("unsupported name: \(entry)", 2) }
+    let name = environment["KEYCHAIN_ENV"].flatMap { $0.isEmpty ? nil : $0 } ?? (args[0] as NSString).lastPathComponent
+    guard isEntryName(name) else { fail("unsupported name: \(name)", 2) }
     let launch = plan(args)
-    var variables: Variables = []
-    if let data = readItem(entry, .variables) {
-        var approvals = loadApprovals(entry)
-        if !approvals.contains(launch.chain) {
-            let paths = launch.chain.map(\.path)
-            let changed = approvals.contains { $0.map(\.path) == paths }
-            var reason = "let \(describeChain(launch.chain)) use the “\(entry)” keys"
-            if changed { reason += ", although it changed since you allowed it" }
-            guard confirm(reason) else { fail("not allowed; \(args[0]) was not started") }
-            approvals.removeAll { $0.map(\.path) == paths }
-            approvals.append(launch.chain)
-            saveApprovals(entry, approvals)
-        }
-        variables = decodeVariables(data, entry)
+    guard let entry = loadStore().store.entries[name], !entry.variables.isEmpty else {
+        execute(launch, childEnvironment([]))
     }
-    execute(launch, childEnvironment(variables))
+    if !entry.approvals.contains(launch.chain) {
+        let paths = launch.chain.map(\.path)
+        let changed = entry.approvals.contains { $0.map(\.path) == paths }
+        var reason = "let \(describeChain(launch.chain)) use the “\(name)” keys"
+        if changed { reason += ", although it changed since you allowed it" }
+        guard confirm(reason) else { fail("not allowed; \(args[0]) was not started") }
+        updateStore { store in
+            store.entries[name]?.approvals.removeAll { $0.map(\.path) == paths }
+            store.entries[name]?.approvals.append(launch.chain)
+        }
+    }
+    execute(launch, childEnvironment(entry.variables))
 }
 
-/// A value starting with ' or " must end with the same quote. Inside,
-/// \' (or \") is the quote and \\ a backslash; other backslashes stay. An
-/// unquoted value is taken as it is. Errors never include the value.
+/// A value starting with ' or " must end with the same quote. Inside '...',
+/// \' is a quote and \\ a backslash. Inside "...", as in POSIX shells,
+/// \" \\ \$ and \` are those characters, so `show` output can be given back.
+/// Other backslashes stay. An unquoted value is taken as it is. Errors never
+/// include the value.
 func parseValue(_ raw: String) -> Result<String, ValueError> {
     guard let quote = raw.first, quote == "'" || quote == "\"" else { return .success(raw) }
+    let escapable: Set<Character> = quote == "'" ? ["'", "\\"] : ["\"", "\\", "$", "`"]
     var value = ""
     var i = raw.index(after: raw.startIndex)
     while i < raw.endIndex {
         let c = raw[i]
         let next = raw.index(after: i)
-        if c == "\\", next < raw.endIndex, raw[next] == quote || raw[next] == "\\" {
+        if c == "\\", next < raw.endIndex, escapable.contains(raw[next]) {
             value.append(raw[next])
             i = raw.index(after: next)
         } else if c == quote {
@@ -423,62 +535,98 @@ struct ValueError: Error {
 }
 
 func setCommand(_ args: [String]) {
-    let entry = checkedEntry(args)
-    guard confirm("change the “\(entry)” keys") else { fail("not confirmed; nothing changed") }
-    var variables = decodeVariables(readItem(entry, .variables), entry)
-    var added: [String] = [], changed: [String] = [], removed: [String] = []
-    let lines = readLines(prompt: "VAR=value lines for \(entry) (VAR= removes VAR), then Enter and Ctrl-D; input is not shown:\n")
+    let name = checkedEntry(args)
+    guard confirm("change the “\(name)” keys") else { fail("not confirmed; nothing changed") }
+    // Every line is checked before anything changes.
+    var updates: [Variable] = []
+    let lines = readLines(prompt: "VAR=value lines for \(name) (VAR= removes VAR), then Enter and Ctrl-D; input is not shown:\n")
     for (number, line) in lines.enumerated() {
         if line.isEmpty || line.hasPrefix("#") { continue }
         guard let eq = line.firstIndex(of: "="), isVariableName(String(line[..<eq])) else {
             fail("line \(number + 1) is not VAR=value; nothing changed")
         }
-        let name = String(line[..<eq])
-        let value: String
+        let variable = String(line[..<eq])
         switch parseValue(String(line[line.index(after: eq)...])) {
-        case .success(let parsed): value = parsed
-        case .failure(let error): fail("line \(number + 1): \(name) \(error.message); nothing changed")
+        case .success(let value): updates.append(Variable(name: variable, value: value))
+        case .failure(let error): fail("line \(number + 1): \(variable) \(error.message); nothing changed")
         }
-        let index = variables.firstIndex { $0.name == name }
-        if value.isEmpty {
-            if let index { variables.remove(at: index); removed.append(name) }
-        } else if let index {
-            variables[index].value = value; changed.append(name)
-        } else {
-            variables.append((name, value)); added.append(name)
+    }
+    let (added, changed, removed) = updateStore { store -> ([String], [String], [String]) in
+        var entry = store.entries[name] ?? Entry()
+        var added: [String] = [], changed: [String] = [], removed: [String] = []
+        for update in updates {
+            let index = entry.variables.firstIndex { $0.name == update.name }
+            if update.value.isEmpty {
+                if let index { entry.variables.remove(at: index); removed.append(update.name) }
+            } else if let index {
+                entry.variables[index].value = update.value; changed.append(update.name)
+            } else {
+                entry.variables.append(update); added.append(update.name)
+            }
         }
+        store.entries[name] = entry.variables.isEmpty ? nil : entry
+        return (added, changed, removed)
     }
     if added.isEmpty && changed.isEmpty && removed.isEmpty {
-        warn("nothing changed for \(entry)")
+        warn("nothing changed for \(name)")
         return
     }
-    if variables.isEmpty {
-        deleteItem(entry, .variables)
-        deleteItem(entry, .approvals)
-    } else {
-        writeItem(entry, .variables, encodeVariables(variables))
-    }
-    var summary = "\(entry):"
+    var summary = "\(name):"
     if !added.isEmpty { summary += " added " + added.joined(separator: ",") }
     if !changed.isEmpty { summary += " changed " + changed.joined(separator: ",") }
     if !removed.isEmpty { summary += " removed " + removed.joined(separator: ",") }
     warn(summary)
 }
 
+/// Double-quoted for POSIX shells: inside "...", only " \\ $ and ` are
+/// special, and a backslash makes each literal. Values never hold a newline.
+func shellQuoted(_ value: String) -> String {
+    var quoted = "\""
+    for c in value {
+        if c == "\"" || c == "\\" || c == "$" || c == "`" { quoted.append("\\") }
+        quoted.append(c)
+    }
+    return quoted + "\""
+}
+
 func showCommand(_ args: [String]) {
-    let entry = checkedEntry(args)
-    guard confirm("show the “\(entry)” keys") else { fail("not confirmed") }
-    let variables = decodeVariables(readItem(entry, .variables), entry)
-    if variables.isEmpty { warn("no variables for \(entry)") }
-    for (name, value) in variables { print("\(name)=\(value)") }
-    // Comment lines, so the output can be given back to `set`.
-    for chain in loadApprovals(entry) { print("# allowed: \(describeChain(chain))") }
+    if args.isEmpty {
+        let names = loadStore().store.entries.keys.sorted()
+        if names.isEmpty { warn("no entries") }
+        for name in names { print(name) }
+        return
+    }
+    let name = checkedEntry(args)
+    guard confirm("show the “\(name)” keys") else { fail("not confirmed") }
+    guard let entry = loadStore().store.entries[name] else { fail("no entry \(name)") }
+    // VAR="value" lines that a POSIX shell can eval and `set` reads back;
+    // the allowed programs as comments, which both skip.
+    for variable in entry.variables { print("\(variable.name)=\(shellQuoted(variable.value))") }
+    for chain in entry.approvals { print("# allowed: \(describeChain(chain))") }
 }
 
 func revokeCommand(_ args: [String]) {
-    let entry = checkedEntry(args)
-    deleteItem(entry, .approvals)
-    warn("\(entry): no programs are allowed now")
+    let name = checkedEntry(args)
+    let found = updateStore { store -> Bool in
+        guard store.entries[name] != nil else { return false }
+        store.entries[name]?.approvals = []
+        return true
+    }
+    guard found else { fail("no entry \(name)") }
+    warn("\(name): no programs are allowed now")
+}
+
+func migrateCommand(_ args: [String]) {
+    guard args.isEmpty else { usageExit() }
+    let message = withLock { () -> String in
+        let items = listItems()
+        guard let newest = items.max(by: { $0.generation < $1.generation }) else { return "nothing stored yet" }
+        if newest.creator == ownCDHash && items.count == 1 { return "the store is already saved by this build" }
+        let (store, _) = loadStore(hint: false)
+        saveStore(store, replacing: items)
+        return "saved the store with this build; the Keychain will not ask it again"
+    }
+    warn(message)
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -487,5 +635,6 @@ case "run": runCommand(Array(args.dropFirst()))
 case "set": setCommand(Array(args.dropFirst()))
 case "show": showCommand(Array(args.dropFirst()))
 case "revoke": revokeCommand(Array(args.dropFirst()))
+case "migrate": migrateCommand(Array(args.dropFirst()))
 default: usageExit()
 }

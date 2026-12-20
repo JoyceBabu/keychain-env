@@ -5,6 +5,7 @@
 # or a person.
 set -u
 bin=${1:?usage: test.sh PATH-TO-TEST-BUILD}
+bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
 work=$(mktemp -d "${TMPDIR:-/tmp}/keychain-env-test.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 export KEYCHAIN_ENV_TEST_STORE=$work/store
@@ -23,6 +24,14 @@ check() {  # check NAME EXPECTED ACTUAL
 kce() { "$bin" "$@"; }
 yes_() { KEYCHAIN_ENV_TEST_CONFIRM=yes "$bin" "$@"; }
 no_() { KEYCHAIN_ENV_TEST_CONFIRM=no "$bin" "$@"; }
+# values ENTRY: show's output evaluated by sh, printed back as NAME=value
+values() {
+  local out names
+  out=$(yes_ show "$1" 2>/dev/null)
+  names=$(printf '%s\n' "$out" | grep -v '^#' | cut -d= -f1)
+  # shellcheck disable=SC2086
+  sh -c 'eval "$1"; shift; for n; do eval "printf \"%s=%s\\n\" \"\$n\" \"\$$n\""; done' sh "$out" $names
+}
 
 # A script target that prints its arguments and the variables under test.
 cat > "$work/bin/tool" <<'EOF'
@@ -38,17 +47,17 @@ export PATH="$work/bin:$PATH"
 check "set adds" "keychain-env: tool: added ABC,BCD" "$(printf 'ABC=1\nBCD=2\n' | yes_ set tool 2>&1 | grep -v '^\[confirm\]')"
 check "set merges, VAR= removes" "keychain-env: tool: added DEF removed BCD" \
   "$(printf 'DEF=3\nBCD=\n' | yes_ set tool 2>&1 | grep -v '^\[confirm\]')"
-check "show" $'ABC=1\nDEF=3' "$(yes_ show tool 2>/dev/null)"
+check "show prints double-quoted values" $'ABC="1"\nDEF="3"' "$(yes_ show tool 2>/dev/null)"
 check "show asks first" "[confirm] show the “tool” keys" "$(yes_ show tool 2>&1 >/dev/null)"
 check "set asks first" "[confirm] change the “tool” keys" "$(printf 'X=1\nX=\n' | yes_ set tool 2>&1 | head -1)"
 check "show refused" "keychain-env: not confirmed" "$(no_ show tool 2>&1 | grep -v '^\[confirm\]')"
 printf 'ABC=changed\n' | no_ set tool >/dev/null 2>&1
-check "set refused changes nothing" $'ABC=1\nDEF=3' "$(yes_ show tool 2>/dev/null)"
+check "set refused changes nothing" $'ABC=1\nDEF=3' "$(values tool)"
 check "bad line" "keychain-env: line 2 is not VAR=value; nothing changed" \
   "$(printf 'ABC=x\nnope\n' | yes_ set tool 2>&1 | grep -v '^\[confirm\]')"
-check "bad line changes nothing" $'ABC=1\nDEF=3' "$(yes_ show tool 2>/dev/null)"
+check "bad line changes nothing" $'ABC=1\nDEF=3' "$(values tool)"
 printf 'ABC=one = two "q" *\n' | yes_ set tool >/dev/null 2>&1
-check "odd values kept exactly" 'ABC=one = two "q" *' "$(yes_ show tool 2>/dev/null | head -1)"
+check "odd values kept exactly" 'ABC=one = two "q" *' "$(values tool | head -1)"
 printf '%s\n' "Q1='a b'" 'Q2="x=\"y\""' "Q3='it\\'s'" "Q4='\\'q\\''" 'Q5=a\b' "Q6='end\\\\'" "Q7='a\\b'" "Q8=a'b" \
   | yes_ set quotes >/dev/null 2>&1
 check "quoted values" "Q1=a b
@@ -58,7 +67,7 @@ Q4='q'
 Q5=a\\b
 Q6=end\\
 Q7=a\\b
-Q8=a'b" "$(yes_ show quotes 2>/dev/null)"
+Q8=a'b" "$(values quotes)"
 check "unescaped quote inside quotes" "keychain-env: line 2: K2 has an unescaped ' inside '...'; write \\'; nothing changed" \
   "$(printf '%s\n' "K1=ok" "K2='it's'" | yes_ set quotes 2>&1 | grep -v '^\[confirm\]')"
 check "missing closing quote" "keychain-env: line 1: K has no closing \"; nothing changed" \
@@ -66,6 +75,25 @@ check "missing closing quote" "keychain-env: line 1: K has no closing \"; nothin
 check "errors keep nothing" "" "$(yes_ show quotes 2>/dev/null | grep '^K')"
 printf "Q1=''\n" | yes_ set quotes >/dev/null 2>&1
 check "quoted empty value removes" "Q2" "$(yes_ show quotes 2>/dev/null | head -1 | cut -d= -f1)"
+
+# --- show output is safe to eval and goes back into set unchanged
+printf '%s\n' 'E1=$HOME `touch pwned1` $(touch pwned2)' 'E2=back\slash "dq" '"'sq'"' end\' 'E3=;&|<>*?[]{}~!#%^' \
+  | yes_ set evaltest >/dev/null 2>&1
+check "show escapes \" \\ \$ and \`" 'E1="\$HOME \`touch pwned1\` \$(touch pwned2)"' "$(yes_ show evaltest 2>/dev/null | head -1)"
+check "eval in sh gives the exact values" 'E1=$HOME `touch pwned1` $(touch pwned2)
+E2=back\slash "dq" '"'sq'"' end\
+E3=;&|<>*?[]{}~!#%^' "$(cd "$work" && values evaltest)"
+check "eval runs nothing" "" "$(ls "$work" | grep pwned)"
+for shell in /bin/dash /bin/bash /bin/zsh; do
+  [[ -x $shell ]] || continue
+  check "eval in $shell" 'back\slash "dq" '"'sq'"' end\' \
+    "$("$shell" -c 'eval "$1"; printf %s "$E2"' sh "$(yes_ show evaltest 2>/dev/null)")"
+done
+before=$(yes_ show evaltest 2>/dev/null)
+yes_ show evaltest 2>/dev/null | yes_ set evaltest >/dev/null 2>&1
+check "show output goes back into set unchanged" "$before" "$(yes_ show evaltest 2>/dev/null)"
+printf '%s\n' 'D1="a\$b\`c"' 'D2="keep\n"' | yes_ set evaltest >/dev/null 2>&1
+check "set reads POSIX double-quote escapes" $'D1=a$b`c\nD2=keep\\n' "$(values evaltest | grep '^D')"
 check "empty input" "keychain-env: nothing changed for tool" "$(yes_ set tool < /dev/null 2>&1 | grep -v '^\[confirm\]')"
 check "bad entry name" "keychain-env: unsupported name: a b" "$(yes_ set 'a b' 2>&1 </dev/null)"
 
@@ -136,8 +164,52 @@ check "revoke" "keychain-env: tool: no programs are allowed now" "$(kce revoke t
 check "after revoke asks again" "[confirm] let $(realpath "$work/bin/tool") (run by /bin/sh) use the “tool” keys" \
   "$(no_ run tool 2>&1 | head -1)"
 yes_ show tool 2>/dev/null | grep -v '^#' | sed 's/=.*/=/' | yes_ set tool >/dev/null 2>&1
-check "removing every variable deletes the entry" "" "$(ls "$KEYCHAIN_ENV_TEST_STORE" | grep '^tool\.')"
+check "removing every variable deletes the entry" "" "$(kce show 2>/dev/null | grep -x tool)"
 check "usage" 2 "$(kce >/dev/null 2>&1; echo $?)"
+
+# --- listing and missing entries
+check "show without a name lists entries" $'envtool\nevaltest\npi\nquotes' "$(kce show 2>/dev/null)"
+check "show unknown entry" "keychain-env: no entry nope" "$(yes_ show nope 2>&1 | grep -v '^\[confirm\]')"
+check "revoke unknown entry" "keychain-env: no entry nope" "$(kce revoke nope 2>&1)"
+
+# --- one stored copy, replaced on every save
+copies() { ls "$KEYCHAIN_ENV_TEST_STORE" | grep -c '\.data$'; }
+check "one stored copy" 1 "$(copies)"
+before=$(ls "$KEYCHAIN_ENV_TEST_STORE" | grep '\.data$')
+printf 'NEW=1\n' | yes_ set pi >/dev/null 2>&1
+check "a save writes a new copy and removes the old" "1 / yes" \
+  "$(copies) / $([[ $(ls "$KEYCHAIN_ENV_TEST_STORE" | grep '\.data$') != "$before" ]] && echo yes)"
+check "reading changes nothing" "$(ls "$KEYCHAIN_ENV_TEST_STORE")" \
+  "$(kce show >/dev/null 2>&1; KEYCHAIN_ENV=pi no_ run tool >/dev/null 2>&1; ls "$KEYCHAIN_ENV_TEST_STORE")"
+
+# --- another build, and migrate
+hint="keychain-env: the store was saved by another build of keychain-env; run \`keychain-env migrate\` so this one is not asked again"
+check "another build gets a hint" "$hint" "$(KEYCHAIN_ENV_TEST_CDHASH=build-2 kce show 2>&1 >/dev/null)"
+check "migrate saves with this build" "keychain-env: saved the store with this build; the Keychain will not ask it again" \
+  "$(KEYCHAIN_ENV_TEST_CDHASH=build-2 kce migrate 2>&1)"
+check "no hint after migrate" "" "$(KEYCHAIN_ENV_TEST_CDHASH=build-2 kce show 2>&1 >/dev/null)"
+check "migrate again: nothing to do" "keychain-env: the store is already saved by this build" \
+  "$(KEYCHAIN_ENV_TEST_CDHASH=build-2 kce migrate 2>&1)"
+check "migrate keeps everything" "ABC=from-pi" "$(KEYCHAIN_ENV_TEST_CDHASH=build-2 values pi | head -1)"
+export KEYCHAIN_ENV_TEST_CDHASH=build-2
+
+# --- an older copy that cannot be removed is ignored, then cleaned up
+out=$(printf 'ABC=newer\n' | KEYCHAIN_ENV_TEST_DELETE_FAILS=1 yes_ set pi 2>&1 | grep -v '^\[confirm\]')
+check "failed removal warns" "keychain-env: could not remove the older copy" "$(head -1 <<< "$out" | sed 's/ store-.*//')"
+check "both copies remain" 2 "$(copies)"
+check "the newest copy is used" "ABC=newer" "$(values pi | head -1)"
+printf 'ABC=newest\n' | yes_ set pi >/dev/null 2>&1
+check "the next save removes both" "1 / ABC=newest" "$(copies) / $(values pi | head -1)"
+
+# --- simultaneous changes are not lost
+for n in 1 2 3 4 5 6 7 8; do printf 'PAR%s=%s\n' $n $n | yes_ set par >/dev/null 2>&1 & done; wait
+check "simultaneous sets all kept" 8 "$(yes_ show par 2>/dev/null | grep -c '^PAR')"
+check "and one stored copy" 1 "$(copies)"
+
+# --- unreadable store
+newest=$(ls "$KEYCHAIN_ENV_TEST_STORE" | grep '\.data$')
+printf 'not json' > "$KEYCHAIN_ENV_TEST_STORE/$newest"
+check "unreadable store" "keychain-env: the store (${newest%.data}) is unreadable" "$(kce show 2>&1)"
 
 echo
 if (( failures )); then echo "$failures failed"; exit 1; fi
